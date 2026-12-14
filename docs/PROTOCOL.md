@@ -117,6 +117,57 @@ until `resp[0] == 0x51 && resp[1] == 0x06`:
 
 Values of `0` or above `100`, or responses with `resp[2] != 1`, are ignored.
 
+## M4K family (`2023`)
+
+Used by the M3 4K Mouse when wired (`2023:f008`) and by its 2.4 GHz receiver
+(`2023:f006`). Both expose the same request and reply. The vendor's bootloader
+PIDs (`2023:f007`, `2023:f005`) are not handled.
+
+### Transport
+
+- Vendor collection: usage page `0xffff`, usage `0x0000`, on the third HID
+  interface (`0003:2023:F006.*/input2`). Its report descriptor starts
+  `06 ff ff 09 00 a1 01`.
+- One 64-byte feature report with no report ID. The module sends and reads it
+  as a 65-byte buffer whose byte 0 is the report ID `0x00`.
+
+### Battery query
+
+Request, 65 bytes:
+
+| Byte | Value |
+|---|---|
+| `0` | `0x00` (report ID) |
+| `3` | `0x02` |
+| `4` | `0x02` |
+| `6` | `0x83` |
+| others | `0x00` |
+
+Send it with `SET_REPORT` (feature), wait about 30 ms, then read the feature
+report with `GET_REPORT` (feature) into a 65-byte buffer.
+
+Reply, 65 bytes, captured from the dock:
+
+```text
+00 a1 00 02 02 00 83 00 64 00 ...
+```
+
+| Byte | Meaning |
+|---|---|
+| `0` | Report ID (`0x00`) |
+| `3`, `4`, `6` | Echo of the request (`0x02`, `0x02`, `0x83`) |
+| `7` | Charge state. Not decoded yet (`0x00` on the dock, `0x01` wired) |
+| `8` | Battery percentage (`0x64` = 100%) |
+
+Values `0` and above `100` are ignored, as in the Telink family. Replies that do
+not echo bytes `3`, `4` and `6` are ignored.
+
+### Source
+
+The request and offsets come from `GetBattery` in the vendor's Windows driver
+(`DriverCore.exe`, extracted from the M3 4K Mouse driver package). They were
+confirmed against the dock on Linux with one captured reply.
+
 ## What the module does with it
 
 1. Every `poll_ms` (default 60 s; `retry_ms` until the first successful read),

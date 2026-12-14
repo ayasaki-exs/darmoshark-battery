@@ -20,6 +20,11 @@
  *    0x0001 (`dms` contract), documented in `darmoshark-m3-configurator` and
  *    verified in SwarlexBattery.
  *
+ * 3. M4K (2023) 65-byte feature report (report ID 0x00) on usage page 0xffff,
+ *    usage 0x0000, used by the M3 4K Mouse, wired (2023:f008) and via its 2.4
+ *    GHz receiver (2023:f006). The
+ *    request and offsets come from the vendor's Windows driver (GetBattery).
+ *
  * Keep it in sync with tests/protocol_test.c.
  */
 #ifndef DARMOSHARK_PROTOCOL_H
@@ -157,6 +162,65 @@ static inline int darmoshark_parse_telink_power(const ds_u8 *resp,
 		return 0;
 
 	value = resp[11];
+	if (value < 1 || value > 100)
+		return 0;
+
+	*percent = value;
+	return 1;
+}
+
+/*
+ * 2023:f006 — M3 4K Mouse 2.4 GHz receiver. The vendor driver (GetBattery in
+ * DriverCore.exe) uses a 65-byte feature report: report ID 0x00 followed by a
+ * 64-byte payload. The request sets bytes 3, 4 and 6; the reply echoes them.
+ */
+#define DS_M4K_REPORT_LEN 65
+#define DS_M4K_ECHO_LEN 9
+#define DS_M4K_PERCENT_BYTE 8
+
+/*
+ * Build the battery request `[0, 0, 0, 2, 2, 0, 0x83, 0, ...]`.
+ */
+static inline void darmoshark_build_m4k_battery(ds_u8 *out)
+{
+	unsigned int i;
+
+	for (i = 0; i < DS_M4K_REPORT_LEN; i++)
+		out[i] = 0;
+
+	out[3] = 0x02;
+	out[4] = 0x02;
+	out[6] = 0x83;
+}
+
+/*
+ * Whether a reply echoes the request bytes 3, 4 and 6.
+ */
+static inline int darmoshark_is_m4k_battery_echo(const ds_u8 *resp,
+						 unsigned int len)
+{
+	return len >= DS_M4K_ECHO_LEN && resp[3] == 0x02 && resp[4] == 0x02 &&
+	       resp[6] == 0x83;
+}
+
+/*
+ * Parse the battery percentage out of a 2023:f006 reply: byte 8, valid range
+ * 1..100 (0 is treated as no reading, like the Telink family). Byte 7 is the
+ * charge state; its meaning is not decoded yet.
+ *
+ * Returns 1 and stores the percentage on success, 0 otherwise.
+ */
+static inline int darmoshark_parse_m4k_battery(const ds_u8 *resp,
+					       unsigned int len, ds_u8 *percent)
+{
+	ds_u8 value;
+
+	if (!darmoshark_is_m4k_battery_echo(resp, len))
+		return 0;
+	if (len <= DS_M4K_PERCENT_BYTE)
+		return 0;
+
+	value = resp[DS_M4K_PERCENT_BYTE];
 	if (value < 1 || value > 100)
 		return 0;
 

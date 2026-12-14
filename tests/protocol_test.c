@@ -148,6 +148,67 @@ int main(void)
 	telink[1] = DS_TELINK_OP_IDENTIFY;
 	CHECK(!darmoshark_parse_telink_power(telink, 11, &percent));
 
+	/* 2023:f006 request `[0, 0, 0, 2, 2, 0, 0x83, 0, ...]`, 65 bytes. */
+	{
+		ds_u8 m4k[DS_M4K_REPORT_LEN];
+
+		darmoshark_build_m4k_battery(m4k);
+		CHECK(m4k[0] == 0);
+		CHECK(m4k[1] == 0);
+		CHECK(m4k[2] == 0);
+		CHECK(m4k[3] == 2);
+		CHECK(m4k[4] == 2);
+		CHECK(m4k[5] == 0);
+		CHECK(m4k[6] == 0x83);
+		for (i = 7; i < DS_M4K_REPORT_LEN; i++)
+			CHECK(m4k[i] == 0);
+	}
+
+	/* Captured 2023:f006 reply: echo 02 02 83, byte 8 = 0x64 (100%). */
+	{
+		static const ds_u8 m4k_reply[DS_M4K_REPORT_LEN] = {
+			0x00, 0xa1, 0x00, 0x02, 0x02, 0x00, 0x83, 0x00, 0x64,
+		};
+		ds_u8 reply[DS_M4K_REPORT_LEN];
+
+		memset(reply, 0, sizeof(reply));
+		memcpy(reply, m4k_reply, sizeof(m4k_reply));
+		percent = 0;
+		CHECK(darmoshark_is_m4k_battery_echo(reply, DS_M4K_REPORT_LEN));
+		CHECK(darmoshark_parse_m4k_battery(reply, DS_M4K_REPORT_LEN,
+						   &percent));
+		CHECK(percent == 100);
+
+		/* A 37% reading at the same offset. */
+		reply[8] = 37;
+		CHECK(darmoshark_parse_m4k_battery(reply, DS_M4K_REPORT_LEN,
+						   &percent));
+		CHECK(percent == 37);
+
+		/* Invalid readings: 0 means no reading, >100 is impossible. */
+		reply[8] = 0;
+		CHECK(!darmoshark_parse_m4k_battery(reply, DS_M4K_REPORT_LEN,
+						    &percent));
+		reply[8] = 101;
+		CHECK(!darmoshark_parse_m4k_battery(reply, DS_M4K_REPORT_LEN,
+						    &percent));
+		reply[8] = 100;
+
+		/* A reply that does not echo the request is not a reading. */
+		reply[3] = 0x01;
+		CHECK(!darmoshark_is_m4k_battery_echo(reply, DS_M4K_REPORT_LEN));
+		CHECK(!darmoshark_parse_m4k_battery(reply, DS_M4K_REPORT_LEN,
+						    &percent));
+		reply[3] = 0x02;
+		reply[6] = 0x82;
+		CHECK(!darmoshark_parse_m4k_battery(reply, DS_M4K_REPORT_LEN,
+						    &percent));
+		reply[6] = 0x83;
+
+		/* Too short to contain byte 8. */
+		CHECK(!darmoshark_parse_m4k_battery(reply, 8, &percent));
+	}
+
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);
 		return 1;
