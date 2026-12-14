@@ -7,6 +7,9 @@
  * - Nordic (1915): 64-byte vendor protocol on usage page 0xff0a, usage 0x0001.
  * - Telink (248a): 21-byte feature report 0x51 on usage page 0x008c, usage
  *   0x0001.
+ * - M4K (2023): 65-byte feature report (ID 0) on the 0xffff:0x0000 vendor
+ *   collection of the M3 4K Mouse, wired (2023:f008) and 2.4 GHz receiver
+ *   (2023:f006).
  *
  * This module implements only the battery query and registers the result as a
  * peripheral power_supply. UPower picks it up and desktop battery widgets
@@ -46,9 +49,14 @@
 #define DS_TELINK_RECEIVER_PID 0xff30
 #define DS_TELINK_2K_RECEIVER_PID 0xff31
 
+#define DS_M4K_VENDOR_ID 0x2023
+#define DS_M4K_WIRED_PID 0xf008
+#define DS_M4K_RECEIVER_PID 0xf006
+
 #define DS_READ_TIMEOUT_MS 1500
 #define DS_PRIMER_TIMEOUT_MS 800
 #define DS_TELINK_POLL_STEP_MS 15
+#define DS_M4K_SETTLE_MS 30
 #define DS_FIRST_POLL_MS 1000
 #define DS_MIN_INTERVAL_MS 1000
 
@@ -67,6 +75,7 @@ static struct workqueue_struct *ds_wq;
 struct darmoshark_device {
 	struct hid_device *hdev;
 	bool telink;
+	bool m4k;
 	int wireless;
 	bool stopping;
 	struct power_supply *psy;
@@ -78,6 +87,8 @@ struct darmoshark_device {
 	struct completion resp;
 	u8 cmd_buf[DS_REPORT_LEN];
 	u8 resp_buf[DS_REPORT_LEN];
+	u8 m4k_buf[DS_M4K_REPORT_LEN];
+	u8 m4k_resp[DS_M4K_REPORT_LEN];
 	bool resp_pending;
 	bool resp_valid;
 	bool have_reading;
@@ -113,6 +124,10 @@ static const char *ds_model(u32 product)
 		return "Darmoshark M3 (2.4 GHz)";
 	case DS_TELINK_2K_RECEIVER_PID:
 		return "Darmoshark M3 (2.4 GHz 2K)";
+	case DS_M4K_WIRED_PID:
+		return "Darmoshark M3 4K (wired)";
+	case DS_M4K_RECEIVER_PID:
+		return "Darmoshark M3 4K (2.4 GHz)";
 	default:
 		return "Darmoshark";
 	}
@@ -243,7 +258,7 @@ static int ds_raw_event(struct hid_device *hdev, struct hid_report *report,
 
 	(void)report;
 
-	if (!ds || ds->telink || size < DS_REPORT_LEN)
+	if (!ds || ds->telink || ds->m4k || size < DS_REPORT_LEN)
 		return 0;
 	if (!darmoshark_is_power_response(data, (unsigned int)size))
 		return 0;
@@ -340,6 +355,33 @@ static bool ds_query_telink(struct darmoshark_device *ds, u8 *percent)
 					     DS_TELINK_REPORT_LEN, percent) != 0;
 }
 
+/*
+ * 2023:f006 receiver: one SET_FEATURE of the 65-byte request, a short settle,
+ * then one GET_FEATURE of the reply. Layout matches the vendor driver's
+ * GetBattery (see darmoshark_protocol.h).
+ */
+static bool ds_query_m4k(struct darmoshark_device *ds, u8 *percent)
+{
+	int ret;
+
+	darmoshark_build_m4k_battery(ds->m4k_buf);
+	ret = hid_hw_raw_request(ds->hdev, 0, ds->m4k_buf, DS_M4K_REPORT_LEN,
+				 HID_FEATURE_REPORT, HID_REQ_SET_REPORT);
+	if (ret < 0)
+		return false;
+
+	msleep(DS_M4K_SETTLE_MS);
+
+	memset(ds->m4k_resp, 0, DS_M4K_REPORT_LEN);
+	ret = hid_hw_raw_request(ds->hdev, 0, ds->m4k_resp, DS_M4K_REPORT_LEN,
+				 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
+	if (ret <= DS_M4K_PERCENT_BYTE)
+		return false;
+
+	return darmoshark_parse_m4k_battery(ds->m4k_resp, (unsigned int)ret,
+					    percent) != 0;
+}
+
 static void ds_poll(struct work_struct *work)
 {
 	struct darmoshark_device *ds =
@@ -355,7 +397,10 @@ static void ds_poll(struct work_struct *work)
 		return;
 
 	mutex_lock(&ds->io_lock);
-	if (ds->telink) {
+	if (ds->m4k) {
+		got = ds_query_m4k(ds, &percent);
+		mutex_unlock(&ds->io_lock);
+	} else if (ds->telink) {
 		got = ds_query_telink(ds, &percent);
 		mutex_unlock(&ds->io_lock);
 	} else {
@@ -424,6 +469,23 @@ static bool ds_descriptor_is_config(const struct hid_device *hdev)
 	if (!hdev->dev_rdesc)
 		return false;
 
+	if (hdev->vendor == DS_M4K_VENDOR_ID) {
+		if (hdev->dev_rsize < 7)
+			return false;
+		for (i = 0; i + 6 < hdev->dev_rsize; i++) {
+			/* Usage Page 0xFFFF, Usage 0x0000: 06 ff ff 09 00 a1 01 */
+			if (hdev->dev_rdesc[i] == 0x06 &&
+			    hdev->dev_rdesc[i + 1] == 0xff &&
+			    hdev->dev_rdesc[i + 2] == 0xff &&
+			    hdev->dev_rdesc[i + 3] == 0x09 &&
+			    hdev->dev_rdesc[i + 4] == 0x00 &&
+			    hdev->dev_rdesc[i + 5] == 0xa1 &&
+			    hdev->dev_rdesc[i + 6] == 0x01)
+				return true;
+		}
+		return false;
+	}
+
 	if (hdev->vendor == DS_TELINK_VENDOR_ID) {
 		if (hdev->dev_rsize < 4)
 			return false;
@@ -453,10 +515,15 @@ static bool ds_descriptor_is_config(const struct hid_device *hdev)
 
 static bool ds_has_vendor_collection(const struct hid_device *hdev)
 {
-	unsigned int target = hdev->vendor == DS_TELINK_VENDOR_ID
-				      ? ((0x008cU << 16) | 0x0001U)
-				      : ((0xff0aU << 16) | 0x0001U);
+	unsigned int target;
 	unsigned int i;
+
+	if (hdev->vendor == DS_M4K_VENDOR_ID)
+		target = (0xffffU << 16) | 0x0000U;
+	else if (hdev->vendor == DS_TELINK_VENDOR_ID)
+		target = (0x008cU << 16) | 0x0001U;
+	else
+		target = (0xff0aU << 16) | 0x0001U;
 
 	for (i = 0; i < hdev->maxcollection; i++) {
 		if (hdev->collection[i].usage == target)
@@ -469,6 +536,8 @@ static bool ds_is_wireless_pid(u32 vendor, u32 product)
 {
 	if (vendor == DS_VENDOR_ID)
 		return product == DS_RECEIVER_PID;
+	if (vendor == DS_M4K_VENDOR_ID)
+		return product == DS_M4K_RECEIVER_PID;
 	if (vendor == DS_TELINK_VENDOR_ID)
 		return product == DS_TELINK_RECEIVER_PID ||
 		       product == DS_TELINK_2K_RECEIVER_PID;
@@ -479,6 +548,8 @@ static bool ds_is_supported_usb_id(u32 vendor, u32 product)
 {
 	if (vendor == DS_VENDOR_ID)
 		return product == DS_WIRED_PID || product == DS_RECEIVER_PID;
+	if (vendor == DS_M4K_VENDOR_ID)
+		return product == DS_M4K_WIRED_PID || product == DS_M4K_RECEIVER_PID;
 	if (vendor == DS_TELINK_VENDOR_ID) {
 		switch (product) {
 		case DS_N3_WIRED_PID:
@@ -515,9 +586,9 @@ static int ds_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	if (!ds_has_vendor_collection(hdev)) {
 		hid_warn(hdev,
 			 "vendor usage page without a %s collection; using generic input\n",
-			 hdev->vendor == DS_TELINK_VENDOR_ID
-				 ? "0x008c:0x0001"
-				 : "0xff0a:0x0001");
+			 hdev->vendor == DS_M4K_VENDOR_ID ? "0xffff:0x0000" :
+			 hdev->vendor == DS_TELINK_VENDOR_ID ? "0x008c:0x0001" :
+			 "0xff0a:0x0001");
 		hdev->quirks |= HID_QUIRK_INPUT_PER_APP;
 		return hid_hw_start(hdev, HID_CONNECT_DEFAULT);
 	}
@@ -542,6 +613,7 @@ static int ds_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	}
 	ds->hdev = hdev;
 	ds->telink = hdev->vendor == DS_TELINK_VENDOR_ID;
+	ds->m4k = hdev->vendor == DS_M4K_VENDOR_ID;
 	ds->wireless = ds_is_wireless_pid(hdev->vendor, hdev->product);
 	mutex_init(&ds->io_lock);
 	spin_lock_init(&ds->state_lock);
@@ -551,7 +623,7 @@ static int ds_probe(struct hid_device *hdev, const struct hid_device_id *id)
 
 	queue_delayed_work(ds_wq, &ds->work, msecs_to_jiffies(DS_FIRST_POLL_MS));
 	hid_info(hdev, "Darmoshark battery channel ready (%s, %s)\n",
-		 ds->telink ? "telink" : "nordic",
+		 ds->m4k ? "m4k" : ds->telink ? "telink" : "nordic",
 		 ds->wireless ? "2.4 GHz" : "wired");
 	return 0;
 }
@@ -576,6 +648,8 @@ static const struct hid_device_id darmoshark_devices[] = {
 	{ HID_USB_DEVICE(DS_TELINK_VENDOR_ID, DS_M3S_WIRED_PID) },
 	{ HID_USB_DEVICE(DS_TELINK_VENDOR_ID, DS_TELINK_RECEIVER_PID) },
 	{ HID_USB_DEVICE(DS_TELINK_VENDOR_ID, DS_TELINK_2K_RECEIVER_PID) },
+	{ HID_USB_DEVICE(DS_M4K_VENDOR_ID, DS_M4K_WIRED_PID) },
+	{ HID_USB_DEVICE(DS_M4K_VENDOR_ID, DS_M4K_RECEIVER_PID) },
 	{ }
 };
 MODULE_DEVICE_TABLE(hid, darmoshark_devices);

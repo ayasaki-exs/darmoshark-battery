@@ -25,6 +25,8 @@ Logitech 鼠标能在桌面电源部件里显示电量，是因为内核 `hid-lo
 | `248a:ff10` | Darmoshark N3（有线） |
 | `248a:ff30` | Darmoshark M3 / M3S / N3（2.4 GHz，1K Telink 接收器） |
 | `248a:ff31` | Darmoshark M3 / M3S / N3（2.4 GHz，2K Telink 接收器） |
+| `2023:f008` | Darmoshark M3 4K Mouse（有线） |
+| `2023:f006` | Darmoshark M3 4K Mouse（2.4 GHz 接收器） |
 
 ## 依赖
 
